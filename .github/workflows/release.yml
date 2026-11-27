@@ -1,0 +1,113 @@
+# Builds, signs and publishes AM MESSAGE whenever a version tag (e.g. v2.1.0) is pushed
+# or a GitHub Release is created. Everything happens on GitHub's servers from the code in
+# this repository, and GitHub signs a "build provenance" attestation proving it.
+name: Build & Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 2.1.1"
+        required: true
+
+permissions:
+  contents: write       # create the release and upload the APK
+  id-token: write       # needed for the build attestation
+  attestations: write
+
+env:
+  # SHA-256 of the official signing certificate. The build fails if the APK is signed with anything else.
+  EXPECTED_CERT: 06961bb4b3e9712b60d584184469b9493275c21d1c5faa7d994ccb5d29218070
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out the version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then V="${{ inputs.version }}"; else V="${GITHUB_REF_NAME}"; fi
+          V="${V#v}"
+          echo "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Version must look like 2.1.0 (got $V)"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK parts
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-36" "build-tools;36.1.0" > /dev/null
+
+      - name: Run filter tests
+        run: |
+          mkdir -p /tmp/t
+          javac -d /tmp/t src/ir/smsguard/Rules.java test/*.java
+          java -cp /tmp/t RulesTest
+          java -cp /tmp/t BlockTest
+
+      - name: Build and sign
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then echo "Secret KEYSTORE_B64 is missing (see README → For the maintainer)"; exit 1; fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          KEYSTORE="$RUNNER_TEMP/release.jks" ./build.sh
+          rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Check the signing certificate
+        run: |
+          GOT=$("$ANDROID_HOME/build-tools/36.1.0/apksigner" verify --print-certs build/AM-MESSAGE.apk | grep -m1 'SHA-256' | awk '{print $NF}')
+          echo "certificate: $GOT"
+          [ "$GOT" = "$EXPECTED_CERT" ] || { echo "APK is not signed with the official key!"; exit 1; }
+
+      - name: Name the file and compute SHA-256
+        id: files
+        run: |
+          F="AM-MESSAGE-${{ steps.ver.outputs.tag }}.apk"
+          mv build/AM-MESSAGE.apk "$F"
+          sha256sum "$F" > "$F.sha256"
+          cat "$F.sha256"
+          echo "apk=$F" >> "$GITHUB_OUTPUT"
+          echo "sha=$(cut -d' ' -f1 "$F.sha256")" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.files.outputs.apk }}
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          APK: ${{ steps.files.outputs.apk }}
+          SHA: ${{ steps.files.outputs.sha }}
+        run: |
+          cat > notes-extra.md <<EOF
+
+          ---
+          **تأیید فایل / Verify**
+          - SHA-256: \`$SHA\`
+          - Signing certificate SHA-256: \`$EXPECTED_CERT\`
+          - Built by GitHub Actions from commit \`$GITHUB_SHA\` ([build log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID))
+          EOF
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" "$APK.sha256" --clobber
+            BODY=$(gh release view "$TAG" --json body -q .body)
+            grep -q "تأیید فایل" <<< "$BODY" || gh release edit "$TAG" --notes "$BODY$(cat notes-extra.md)"
+          else
+            gh release create "$TAG" "$APK" "$APK.sha256" --title "AM MESSAGE $TAG" --generate-notes
+            BODY=$(gh release view "$TAG" --json body -q .body)
+            gh release edit "$TAG" --notes "$BODY$(cat notes-extra.md)"
+          fi
