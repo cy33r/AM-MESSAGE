@@ -111,3 +111,5 @@ jobs:
             BODY=$(gh release view "$TAG" --json body -q .body)
             gh release edit "$TAG" --notes "$BODY$(cat notes-extra.md)"
           fi
+          # The in-app updater reads "latest release", which ignores pre-releases.
+          gh release edit "$TAG" --prerelease=false --latest
